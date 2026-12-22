@@ -19,9 +19,9 @@ flowchart LR
 
 | Repositório | Papel |
 | --- | --- |
-| [catalogo-api](https://github.com/MaiconWPassos/cache-aside-api) | API do catálogo. Postgres é a fonte da verdade. Redis guarda leituras e sessões. |
-| [catalogo-web](https://github.com/MaiconWPassos/cache-aside-web) | Interface. Estoque público. Login e área admin em rotas próprias. |
-| [catalogo](https://github.com/MaiconWPassos/cache-aside-pattern) | Este índice. |
+| [catalogo-api](https://github.com/MaiconWPassos/catalogo-api) | API do catálogo. Postgres é a fonte da verdade. Redis guarda leituras e sessões. |
+| [catalogo-web](https://github.com/MaiconWPassos/catalogo-web) | Interface. Estoque público. Login e área admin em rotas próprias. |
+| [catalogo](https://github.com/MaiconWPassos/catalogo) | Este índice. |
 
 ## Como o sistema se organiza
 
