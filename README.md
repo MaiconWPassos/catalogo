@@ -1,130 +1,154 @@
-# Cache-aside
+# Catálogo de produtos
 
-Este repositório é o índice do estudo. Ele não contém a aplicação. O código, o deploy e a infraestrutura estão em três repositórios separados, e este README explica o desenho, as decisões e o que cada um entrega.
+Catálogo de produtos com leitura pública e edição restrita a administrador. O Postgres guarda o estoque. O Redis acelera a leitura e guarda a sessão. Toda alteração fica no histórico.
 
-O objetivo foi construir um sistema pequeno o bastante para caber numa conversa de arquitetura, e completo o bastante para mostrar as escolhas que costumam aparecer nessa conversa: limite de domínio, cache, autenticação, auditoria, interface, entrega contínua e GitOps.
+Este repositório é a porta de entrada do sistema. A API e a interface vivem em repositórios próprios.
 
 ## Repositórios
 
+```mermaid
+flowchart LR
+  catalogo["catalogo<br/>desenho e decisões"]
+  api["catalogo-api<br/>API"]
+  web["catalogo-web<br/>interface"]
+
+  catalogo --> api
+  catalogo --> web
+  web -->|"HTTP"| api
+```
+
 | Repositório | Papel |
 | --- | --- |
-| [cache-aside-api](https://github.com/MaiconWPassos/cache-aside-api) | API de produtos em Node.js, TypeScript e Express. Postgres é a fonte da verdade. Redis guarda leituras e sessões. |
-| [cache-aside-web](https://github.com/MaiconWPassos/cache-aside-web) | Interface em Astro e React. O estoque é público. Login e área admin ficam em rotas próprias. |
-| [cache-aside-infra-k8s](https://github.com/MaiconWPassos/cache-aside-infra-k8s) | Entrada do cluster: Envoy Gateway, Gateway API e uma Application do Argo CD por serviço. |
-| [cache-aside-pattern](https://github.com/MaiconWPassos/cache-aside-pattern) | Este índice. |
+| [catalogo-api](https://github.com/MaiconWPassos/cache-aside-api) | API do catálogo. Postgres é a fonte da verdade. Redis guarda leituras e sessões. |
+| [catalogo-web](https://github.com/MaiconWPassos/cache-aside-web) | Interface. Estoque público. Login e área admin em rotas próprias. |
+| [catalogo](https://github.com/MaiconWPassos/cache-aside-pattern) | Este índice. |
 
-No cluster local, a API responde em `http://api.localhost` e a interface em `http://app.localhost`. Fora do cluster, a API sobe com Docker Compose ou com Node, Postgres e Redis.
+## Como o sistema se organiza
 
-## O problema que o desenho resolve
+```mermaid
+flowchart LR
+  browser["Navegador"]
+  web["Interface"]
+  api["API"]
+  redis["Redis"]
+  pg["Postgres"]
 
-Um catálogo é lido muito mais do que é alterado. Ir ao Postgres em toda leitura funciona, mas desperdiça o banco quando o dado acabou de ser lido. O padrão cache-aside deixa a aplicação decidir:
-
+  browser --> web
+  browser --> api
+  web -->|"lista inicial"| api
+  api --> redis
+  api --> pg
 ```
-Leitura:  API → Redis → achou? responde
-                 └── não achou? lê o Postgres, grava no Redis e responde
 
-Escrita:  API → grava no Postgres → apaga do Redis as chaves afetadas
+| Peça | Responsabilidade |
+| --- | --- |
+| Interface | Estoque público, login e edição |
+| API | Regra de produto, cache, sessão e histórico |
+| Postgres | Catálogo, administradores e histórico |
+| Redis | Cache de leitura e sessão `auth:session:<jti>` |
+
+## Caminho de uma leitura pública
+
+A primeira lista da página `/` é buscada pelo servidor da interface. O navegador depois chama a API de novo para atualizar o catálogo. As duas respostas carregam `X-Cache`.
+
+```mermaid
+sequenceDiagram
+  participant B as Navegador
+  participant W as Interface
+  participant A as API
+  participant R as Redis
+  participant P as Postgres
+
+  B->>W: GET /
+  W->>A: GET /products
+  A->>R: GET products:list
+  alt chave existe
+    R-->>A: lista
+    A-->>W: 200 X-Cache cache
+  else chave ausente
+    A->>P: SELECT products
+    P-->>A: linhas
+    A->>R: SET products:list com TTL
+    A-->>W: 200 X-Cache database
+  end
+  W-->>B: HTML com a lista já renderizada
+  B->>A: GET /products
+  A-->>B: JSON e X-Cache
 ```
 
-A resposta diz de onde veio o dado no cabeçalho `X-Cache`: `cache` ou `database`. A interface mostra essa origem, então o comportamento do cache fica visível, e não só descrito.
+## Caminho de uma escrita
 
-A lista usa a chave `products:list`. Cada produto usa `product:<id>`. As chaves expiram. Uma escrita invalida a lista e o produto alterado, para a próxima leitura não devolver um valor velho.
+Criar, alterar ou apagar produto exige Bearer token e sessão viva no Redis. A escrita grava no Postgres e só então apaga as chaves. A próxima leitura reconstrói o cache.
 
-## Decisões de arquitetura
+```mermaid
+sequenceDiagram
+  participant B as Navegador
+  participant A as API
+  participant R as Redis
+  participant P as Postgres
 
-### A API é organizada por dependência, não por framework
+  B->>A: PUT /products/:id com Bearer
+  A->>A: descriptografa PASETO v4.local
+  A->>R: GET auth:session:jti
+  alt sessão ausente
+    A-->>B: 401
+  else sessão válida
+    A->>P: UPDATE products
+    A->>P: INSERT product_edit_history
+    A->>R: DEL products:list e product:id
+    A-->>B: 200
+  end
+```
 
-O domínio não conhece Express, Prisma, Redis nem PASETO. Os casos de uso falam só com portas. A infraestrutura implementa essas portas. O HTTP só traduz pedido e resposta. A montagem fica em um container de dependências.
+## Decisões
 
-Isso importa porque o cache, o banco e o token podem mudar sem reescrever a regra de produto. Também deixa o teste exercitar a regra sem subir o framework.
+### A API é organizada por dependência
 
-### Escrita de produto exige sessão, não só um token
+```mermaid
+flowchart TB
+  http["presentation<br/>HTTP, validação, OpenAPI"]
+  app["application<br/>casos de uso e cache-aside"]
+  domain["domain<br/>entidades e portas"]
+  infra["infrastructure<br/>Prisma, Redis, scrypt, PASETO"]
 
-Administradores ficam em `admin_users`. A senha é guardada com scrypt. O login devolve um Bearer PASETO `v4.local`, criptografado, e a sessão correspondente fica no Redis com prazo. Logout apaga a sessão. Um token bem formado, mas sem sessão, não autoriza criar, alterar ou remover produto.
+  http --> app
+  app --> domain
+  infra --> domain
+  infra --> app
+```
 
-PASETO foi escolhido no lugar de um JWT apenas assinado porque o conteúdo do token não fica legível para quem o intercepta. A sessão no Redis existe para o logout e a expiração valerem de verdade, e não só até o token vencer.
+O domínio não conhece Express, Prisma, Redis nem PASETO. Os casos de uso falam só com portas. Trocar o cache ou o banco não reescreve a regra de produto.
+
+### A leitura tenta o Redis primeiro
+
+Um catálogo é lido muito mais do que é alterado. A aplicação decide quando ir ao banco. A lista usa `products:list`. Cada produto usa `product:<id>`. O TTL, 60 segundos por padrão, limita uma chave esquecida. A escrita apaga a chave na hora.
+
+Criar um produto apaga a lista. Atualizar ou remover apaga a lista e o produto.
+
+### Escrita exige sessão
+
+A senha fica com scrypt. O login devolve PASETO `v4.local` e grava `auth:session:<jti>` no Redis. Logout apaga a sessão. Um token bem formado, sem sessão, recebe `401`.
+
+O PASETO `v4.local` criptografa o conteúdo. A sessão existe para o logout e a expiração valerem antes do token vencer.
 
 ### Toda edição deixa rastro
 
-Atualizar um produto grava `product_edit_history` com o estado anterior, o estado novo e o administrador que editou. A consulta desse histórico também exige login. A área admin mostra quem mudou o quê.
+`PUT /products/:id` grava `product_edit_history` com o estado anterior, o estado novo e o administrador. A consulta do histórico também exige login.
 
-### A interface não mistura leitura pública com edição
+### A interface separa leitura pública e edição
 
-O estoque em `/` é público e a primeira lista já vem renderizada pelo servidor. `/login` autentica. `/admin` edita produto e mostra o histórico, e redireciona para o login quando não há sessão. O estado da tela fica no Zustand. As chamadas à API, o cache do cliente e as mutações ficam no React Query.
+`/` é público e a primeira lista já vem do servidor. `/login` autentica. `/admin` edita e mostra o histórico.
 
-No cluster, o servidor da interface busca a API pelo endereço interno do Service. O navegador continua chamando `http://api.localhost`, porque é esse o endereço que o computador alcança.
+## Como subir
 
-### Cada serviço publica a si mesmo; o cluster só lê o Git
+1. Na API, `docker compose up --build`. A API fica em `http://localhost:3000`.
+2. Na interface, `npm install` e `npm run dev`. A tela fica em `http://localhost:4321`.
 
-A API e a interface guardam os próprios manifests em `k8s/`. O repositório de infraestrutura guarda o Gateway e uma Application do Argo CD por serviço. O GitHub não acessa o cluster. O Argo CD compara o Git com o cluster e corrige a diferença.
-
-O fluxo de entrega é:
-
-```
-push na main → CI testa ou faz o build → publica a imagem no GHCR → grava a tag no Git → Argo CD atualiza o cluster
-```
-
-A imagem é marcada com o SHA do commit. O cluster não usa `latest`. Se o pacote do GHCR não estiver público, o CI falha, porque o cluster não conseguiria baixar a imagem.
-
-O Gateway é a única entrada. Cada serviço declara um `HTTPRoute` com o próprio hostname. Só namespace com o label `gateway-access: "true"` pode publicar rota.
-
-## O que foi construído
-
-Na API:
-
-- CRUD de produtos com validação e erros de domínio.
-- Cache-aside com Redis e invalidação na escrita.
-- Login, sessão e logout de administrador.
-- Histórico de edição com o autor.
-- Health check de Postgres e Redis, OpenAPI e documentação interativa.
-- Testes ao lado de cada módulo, com cobertura exigida de 100% em statements, branches, functions e lines.
-- Imagem, migrations, HPA, PDB e rota no Kubernetes.
-
-Na interface:
-
-- Estoque público, tela de login e área admin.
-- Layout que empilha no celular e usa duas colunas na área admin em tela larga.
-- SSR da primeira lista de produtos.
-- Imagem Node e manifests próprios, publicados em `app.localhost`.
-
-Na infraestrutura:
-
-- Envoy Gateway e um Gateway HTTP para `*.localhost`.
-- Application raiz que cria as demais a partir de `apps/`.
-- Uma Application para a API e outra para a interface, cada uma apontando para o repositório do serviço.
-
-## Como a IA entrou no desenvolvimento
-
-A IA foi usada como par de implementação, não como substituta do critério de aceite. O pedido definia o comportamento. A implementação só era considerada pronta quando o repositório conseguia provar esse comportamento.
-
-Na API, a regra está em [`AGENTS.md`](https://github.com/MaiconWPassos/cache-aside-api/blob/main/AGENTS.md) e vale para qualquer agente, não só para um editor. Antes de encerrar uma alteração, `npm test` precisa manter 100% de cobertura. Se um ramo novo aparece, o teste desse ramo entra junto. O threshold não pode ser baixado para a alteração passar.
-
-A mesma regra fixa o DDD: caso de uso não importa Prisma, Redis ou PASETO. Isso reduz o tipo de atalho que um agente tende a tomar quando o caminho mais curto é importar a infraestrutura direto no caso de uso.
-
-O que a IA acelerou:
-
-- Escrever a primeira versão de casos de uso, adapters, rotas, manifests e telas a partir de um contrato já decidido.
-- Repetir o padrão de um serviço no seguinte: CI, imagem, kustomize, HTTPRoute e Application do Argo CD.
-- Investigar falha com evidência: cobertura abaixo de 100%, pod sem Secret, imagem que o cluster não conseguia baixar, rota que só respondia pelo Gateway.
-
-O que continuou sendo verificação, e não opinião do modelo:
-
-- A suíte da API falha se a cobertura cair.
-- O CI da API sobe Postgres e Redis de verdade antes de publicar.
-- O CI confere se a imagem publicada é baixável sem credencial.
-- O Argo CD só aplica o que está na `main`. Um ajuste manual no cluster é desfeito.
-- A interface foi aberta no navegador: estoque, login, área admin, histórico e o layout em tela estreita e larga.
-
-A divisão de responsabilidade ficou assim: a pessoa escolhe o limite do sistema, o que pode falhar e o que precisa ficar auditável. A IA encurta o caminho até uma implementação que esses limites consigam reprovar.
+O administrador inicial é `admin` / `admin123`.
 
 ## Como ler o código
 
-1. Comece por este README e pelo [README da API](https://github.com/MaiconWPassos/cache-aside-api#como-o-cache-funciona), na seção do cache.
-2. Na API, siga uma escrita: rota, caso de uso, porta, Prisma, invalidação no Redis e histórico.
-3. Siga um login: hash, PASETO, sessão no Redis e o middleware que protege a escrita.
-4. Na interface, veja `/`, `/login` e `/admin`, e o cabeçalho `X-Cache` na lista.
-5. Na infraestrutura, veja o Gateway, a Application e o `HTTPRoute` de cada serviço.
-
-## Limites conscientes
-
-Este é um estudo, não um sistema de produção. O Gateway local atende HTTP em `*.localhost`. Os segredos de exemplo servem para subir o ambiente. Em produção, a entrada seria HTTPS, os segredos viriam de um cofre, e o Argo CD não ficaria exposto. Essas lacunas estão documentadas no repositório de infraestrutura para a conversa não tratar o cluster local como se já fosse o desenho final.
+1. Este README.
+2. Na API, uma escrita: rota, caso de uso, porta, Prisma, invalidação e histórico.
+3. Um login: hash, PASETO, sessão e o middleware da escrita.
+4. Na interface, `/`, `/login` e `/admin`, e o `X-Cache` da lista.
