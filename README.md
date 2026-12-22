@@ -21,6 +21,7 @@ flowchart LR
 | --- | --- |
 | [catalogo-api](https://github.com/MaiconWPassos/catalogo-api) | API do catálogo. Postgres é a fonte da verdade. Redis guarda leituras e sessões. |
 | [catalogo-web](https://github.com/MaiconWPassos/catalogo-web) | Interface. Estoque público. Login e área admin em rotas próprias. |
+| [catalogo-infra-k8s](https://github.com/MaiconWPassos/catalogo-infra-k8s) | Entrada do cluster e Applications do Argo CD. |
 | [catalogo](https://github.com/MaiconWPassos/catalogo) | Este índice. |
 
 ## Como o sistema se organiza
@@ -46,6 +47,62 @@ flowchart LR
 | API | Regra de produto, cache, sessão e histórico |
 | Postgres | Catálogo, administradores e histórico |
 | Redis | Cache de leitura e sessão `auth:session:<jti>` |
+
+## Exemplo em um cluster real
+
+O desenho abaixo é o recorte de produção deste catálogo. A entrada é HTTPS. Postgres e Redis ficam fora do cluster, em serviço gerenciado, na rede privada. Os pods não recebem senha pelo Git.
+
+```mermaid
+flowchart TB
+  user["Navegador"]
+
+  subgraph edge["Borda"]
+    dns["DNS<br/>app.exemplo.com<br/>api.exemplo.com"]
+    gw["Gateway HTTPS :443"]
+  end
+
+  subgraph cluster["Cluster Kubernetes"]
+    web["Interface<br/>2 a 4 réplicas"]
+    api["API<br/>2 a 6 réplicas"]
+    migrate["Job de migration"]
+    secrets["Secrets vindos do cofre"]
+  end
+
+  subgraph data["Rede privada"]
+    pg["Postgres gerenciado"]
+    redis["Redis gerenciado"]
+  end
+
+  user --> dns --> gw
+  gw -->|"app.exemplo.com"| web
+  gw -->|"api.exemplo.com"| api
+  web -->|"Service interno"| api
+  migrate --> pg
+  api --> pg
+  api --> redis
+  secrets --> api
+  secrets --> migrate
+```
+
+| Peça | No cluster real |
+| --- | --- |
+| Domínio | `https://app.exemplo.com` e `https://api.exemplo.com` |
+| Entrada | Gateway com certificado na porta 443. HTTP redireciona para HTTPS |
+| Interface | Deployment próprio. O servidor chama a API pelo Service interno. O navegador chama `https://api.exemplo.com` |
+| API | 2 a 6 réplicas. Readiness em `/health`. Liveness em `/`. Migration num Job antes das réplicas |
+| Postgres | Serviço gerenciado, com backup. Continua sendo a fonte da verdade |
+| Redis | Serviço gerenciado. Cache de leitura e sessão |
+| Segredos | Cofre da nuvem. O Git guarda só a referência |
+| Entrega | CI publica a imagem com o SHA do commit. O Argo CD aplica o Git. O Argo CD não fica público |
+
+Uma leitura pública nesse cluster:
+
+1. O navegador abre `https://app.exemplo.com`.
+2. O Gateway entrega o pedido à interface.
+3. A interface busca `GET /products` no Service da API.
+4. A API tenta o Redis. Se a chave não existe, lê o Postgres, grava o cache e responde com `X-Cache`.
+
+Uma escrita pede login, confere a sessão no Redis, grava no Postgres, registra o histórico e invalida o cache. No cluster real, esse tráfego passa por HTTPS, e a senha do banco vem do cofre.
 
 ## Caminho de uma leitura pública
 
